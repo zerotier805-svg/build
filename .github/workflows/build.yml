@@ -1,9 +1,23 @@
-name: Universal Auto-Build Zip APK
+name: Universal Auto-Build Hardened APK
 
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Jenis Build"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+      enable_r8_full:
+        description: "Aktifkan R8 Full Mode (eksperimental untuk proyek tanpa proguard-rules)"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build:
@@ -68,61 +82,117 @@ jobs:
           fi
           "$SDKMANAGER" "${PACKAGES[@]}"
 
-      - name: Build & Sign Release APK
+      - name: Build APK
         run: |
           cd "$PROJECT_DIR"
+          MODE="${{ github.event.inputs.build_type || 'release' }}"
+          echo "BUILD_MODE=$MODE" >> "$GITHUB_ENV"
+
           if [ -f "./gradlew" ]; then
             GRADLE_CMD="./gradlew"
           else
             GRADLE_CMD="gradle"
           fi
 
-          # Bangun sandbox-shell otomatis jika modul tersebut ada (MysterSpace / MultiSpace)
           if [ -d "sandbox-shell" ]; then
             echo "Membangun :sandbox-shell & syncShellTemplates..."
             $GRADLE_CMD :sandbox-shell:assembleArm64Release :sandbox-shell:assembleArm32Release :app:syncShellTemplates --no-daemon --console=plain
           fi
 
-          # Bangun Release APK
-          $GRADLE_CMD :app:assembleRelease --no-daemon --console=plain
-
-          # Cari hasil APK release
-          RAW_APK=$(find app/build/outputs/apk/release -name '*unsigned*.apk' | head -n 1)
-          if [ -z "$RAW_APK" ]; then
-            RAW_APK=$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)
-          fi
-          if [ -z "$RAW_APK" ]; then
-            echo "::error::File APK release tidak ditemukan setelah build!"
-            exit 1
+          EXTRA_ARGS=""
+          if [ "${{ github.event.inputs.enable_r8_full }}" = "true" ]; then
+            EXTRA_ARGS="-Pandroid.enableR8.fullMode=true"
           fi
 
-          OUT_APK="$GITHUB_WORKSPACE/${PROJ_NAME}-release-signed.apk"
-
-          # Auto-sign jika masih unsigned
-          if echo "$RAW_APK" | grep -qi "unsigned"; then
-            keytool -genkeypair -v \
-              -keystore /tmp/auto-release.jks \
-              -alias releasekey \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass android123 -keypass android123 \
-              -dname "CN=AutoBuild, OU=Build, O=Personal, L=Local, S=Local, C=ID"
-
-            "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
-              --ks /tmp/auto-release.jks \
-              --ks-pass pass:android123 \
-              --ks-key-alias releasekey \
-              --key-pass pass:android123 \
-              --out "$OUT_APK" \
-              "$RAW_APK"
+          if [ "$MODE" = "debug" ]; then
+            $GRADLE_CMD :app:assembleDebug --no-daemon --console=plain
           else
-            cp "$RAW_APK" "$OUT_APK"
+            $GRADLE_CMD :app:assembleRelease $EXTRA_ARGS --no-daemon --console=plain
           fi
 
-          echo "APK_NAME=${PROJ_NAME}-release-signed.apk" >> "$GITHUB_ENV"
+      - name: Zipalign, Strong Universal Sign (RSA 4096, v1-v4) & Verify
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          cd "$PROJECT_DIR"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 
-      - name: Upload Signed Release APK
+          if [ "$BUILD_MODE" = "debug" ]; then
+            RAW_APK=$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+            OUT_APK="$GITHUB_WORKSPACE/${PROJ_NAME}-debug.apk"
+            cp "$RAW_APK" "$OUT_APK"
+          else
+            RAW_APK=$(find app/build/outputs/apk/release -name '*unsigned*.apk' | head -n 1)
+            if [ -z "$RAW_APK" ]; then
+              RAW_APK=$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)
+            fi
+            if [ -z "$RAW_APK" ]; then
+              echo "::error::File APK release tidak ditemukan!"
+              exit 1
+            fi
+
+            ALIGNED_APK="/tmp/aligned-release.apk"
+            OUT_APK="$GITHUB_WORKSPACE/${PROJ_NAME}-release-signed.apk"
+
+            # 1. Alignment rapi (kompatibel 4KB/16KB)
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$RAW_APK" "$ALIGNED_APK"
+
+            # 2. Persistent keystore dari Secrets jika ada; fallback RSA 4096-bit acak
+            if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+              echo "Menggunakan persistent keystore dari GitHub Secrets."
+              echo "$KEYSTORE_BASE64" | base64 --decode > /tmp/release.jks
+              KS_PASS="$KEYSTORE_PASSWORD"
+              KS_ALIAS="$KEY_ALIAS"
+              KEY_PASS="$KEY_PASSWORD"
+            else
+              echo "::warning::Secrets keystore belum diset. Membuat keystore RSA 4096-bit dengan password acak."
+              KS_PASS="$(openssl rand -hex 24)"
+              KS_ALIAS="releasekey"
+              KEY_PASS="$KS_PASS"
+              keytool -genkeypair -noprompt \
+                -keystore /tmp/release.jks \
+                -alias "$KS_ALIAS" \
+                -keyalg RSA \
+                -keysize 4096 \
+                -sigalg SHA256withRSA \
+                -validity 10000 \
+                -storepass "$KS_PASS" \
+                -keypass "$KEY_PASS" \
+                -dname "CN=${PROJ_NAME} Release, OU=Mobile, O=${PROJ_NAME}, L=Jakarta, S=Jakarta, C=ID"
+            fi
+
+            # 3. Sign lengkap v1 + v2 + v3 + v4
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks /tmp/release.jks \
+              --ks-pass "pass:$KS_PASS" \
+              --ks-key-alias "$KS_ALIAS" \
+              --key-pass "pass:$KEY_PASS" \
+              --min-sdk-version 24 \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled true \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+
+            # 4. Wajib lolos verifikasi signature & bersihkan file sensitif
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK"
+            rm -f /tmp/release.jks "$ALIGNED_APK"
+          fi
+
+          cd "$GITHUB_WORKSPACE"
+          APK_BASENAME=$(basename "$OUT_APK")
+          sha256sum "$APK_BASENAME" | tee "${APK_BASENAME}.sha256"
+          echo "APK_NAME=$APK_BASENAME" >> "$GITHUB_ENV"
+
+      - name: Upload Signed APK & SHA-256 Checksum
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.PROJ_NAME }}-release-signed-apk
-          path: ${{ env.APK_NAME }}
-          
+          name: ${{ env.PROJ_NAME }}-${{ env.BUILD_MODE }}-apk
+          path: |
+            ${{ env.APK_NAME }}
+            ${{ env.APK_NAME }}.sha256
+            
